@@ -1,7 +1,7 @@
 import readline from 'node:readline/promises';
 import { ChatOpenAI } from '@langchain/openai';
-import { tool, createAgent } from 'langchain';
-import { MemorySaver } from '@langchain/langgraph';
+import { tool, createAgent, humanInTheLoopMiddleware } from 'langchain';
+import { Command, MemorySaver } from '@langchain/langgraph';
 import { z } from 'zod';
 
 const model = new ChatOpenAI({
@@ -86,6 +86,12 @@ const emailAgent = createAgent({
     model: model,
     tools: [sendEmail],
     systemPrompt: EMAIL_AGENT_PROMPT,
+    middleware:[
+        humanInTheLoopMiddleware({
+            interruptOn:{send_email:true},
+            descriptionPrefix:'Output email pending approval'
+        })
+    ]
 });
 
 const CONTACT_AGENT_PROMPT = `
@@ -195,6 +201,8 @@ You can schedule calendar events and send emails.
 To send emails/notifications, first call the manage_contacts tool to get email addresses.
 Break down user requests into appropriate tool calls and coordinate the results.
 When a request involves multiple actions, use multiple tools in sequence. Make sure to call the tools in correct order.
+IMPORTANT:If the user rejects an email or action DO NOT recreate.Simply acknowledge the rejection and ask the user what they would like to do instead.Do not attempt to send a modified version unless explicitly instructed by the user.
+If user rejected dont send draft.
 `.trim();
 
 const supervisorAgent = createAgent({
@@ -204,33 +212,66 @@ const supervisorAgent = createAgent({
     checkpointer: new MemorySaver(),
 });
 
+type InterruptValue={
+    actionRequests:{
+        description:string,
+    }[];
+    reviewConfig:{
+        allowDecisions:string[]
+    }[]
+}
 async function main() {
     const config = { configurable: { thread_id: '1' } };
 
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-
+    let interrupts:any[]=[];
     while (true) {
         // const query = `Schedule a design team standup for tomorrow at 9am.
         // Send everyone on design team the email about it`;
+       
 
         const query = await rl.question('You: ');
+        
+        if(query=='/bye') break;
+        const resume:Record<string,any>={};
+        if(interrupts.length){
+            const interrupt=interrupts[0];
+            if(query==='2'){
+                
+            }else{
+                resume[interrupt.id]={decision:[{type:query==='1'?'approve':query==='3'?'reject':''}]}
 
-        const stream = await supervisorAgent.stream(
+            }
+        }
+        const result = await supervisorAgent.invoke(
+            interrupts.length? new Command({resume}):
             {
                 messages: [{ role: 'user', content: query }],
             },
             config
         );
+        interrupts=[]
+        let output='';
+        if(result.__interrupt__){
+            interrupts.push(result.__interrupt__[0]);
+            output+=(result.__interrupt__[0].value as InterruptValue).actionRequests[0].description+'\n\n';
+            output+='Choose one option:\n\n';
+            output+=(result.__interrupt__[0].value as InterruptValue).reviewConfig[0].allowDecisions.map((opt,idx)=>`${idx+1}- ${opt}`).join('\n');
+            console.log('result:',output);
+        }else{
+               console.log('result:',JSON.stringify(result.messages[result.messages.length-1].content));
 
-        for await (const step of stream) {
-            for (const update of Object.values(step)) {
-                if (update && typeof update === 'object' && 'messages' in update) {
-                    for (const message of update.messages) {
-                        console.log(message.toFormattedString());
-                    }
-                }
-            }
         }
+        // for await (const step of stream) {
+        //     for (const update of Object.values(step)) {
+        //         if (update && typeof update === 'object' && 'messages' in update) {
+        //             for (const message of update.messages) {
+        //                 console.log(message.toFormattedString());
+        //             }
+        //         }
+        //     }
+        // }
+        console.log('result:',JSON.stringify(result.__interrupt__));
     }
 
     // const query = `Schedule a team meeting next Tuesday at 2pm for 1 hour.
